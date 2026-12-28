@@ -764,14 +764,18 @@ export class DaftraService {
       throw new ForbiddenException('Not authorized to review reconciliation');
     const project = await this.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, managerId: true } });
     const viewable = getViewableProjects(user);
-    if (!project || (viewable !== null && !viewable.includes(projectId) && project.managerId !== user.id))
+    if (!project || (viewable !== null && !viewable.includes(projectId) && project.managerId !== user.userId))
       throw new ForbiddenException('Project access denied');
     const page = Math.min(100000, Math.max(1, Math.floor(Number(pageInput) || 1)));
     const pageSize = 8;
     const invoiceWhere = { projectId, OR: [{ status: { in: ['CERTIFIED', 'PAID'] } }, { daftraInvoiceId: { not: null } }] };
     const poWhere = { projectId, OR: [{ status: { in: ['APPROVED', 'COMPLETED', 'DELIVERED'] } }, { daftraId: { not: null } }] };
+    const admin = ['Admin', 'System Admin'].includes(user.role);
+    const canInvoices = admin || ['INVOICE_REVIEW', 'INVOICE_APPROVE'].some(p => user.permissions?.includes(p));
+    const canPurchases = admin || user.permissions?.includes('PO_APPROVE');
     const [invoiceCount, poCount] = await Promise.all([
-      this.prisma.invoice.count({ where: invoiceWhere }), this.prisma.purchaseOrder.count({ where: poWhere }),
+      canInvoices ? this.prisma.invoice.count({ where: invoiceWhere }) : Promise.resolve(0),
+      canPurchases ? this.prisma.purchaseOrder.count({ where: poWhere }) : Promise.resolve(0),
     ]);
     const skip = (page - 1) * pageSize;
     const invoiceTake = Math.min(pageSize, Math.max(0, invoiceCount - skip));
@@ -780,7 +784,7 @@ export class DaftraService {
       include: { contract: { include: { subcontractor: true, project: { include: { client: true } } } } },
     }) : [];
     const poTake = pageSize - invoices.length;
-    const orders = poTake ? await this.prisma.purchaseOrder.findMany({ where: poWhere,
+    const orders = canPurchases && poTake ? await this.prisma.purchaseOrder.findMany({ where: poWhere,
       orderBy: [{ issueDate: 'desc' }, { id: 'asc' }], skip: Math.max(0, skip - invoiceCount), take: poTake,
       include: { supplier: true },
     }) : [];
