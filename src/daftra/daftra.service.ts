@@ -1,5 +1,7 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { getViewableProjects } from '../common/permissions-helper';
+import { compareDocument, ExpectedDocument } from './reconciliation';
 import { SettingsService } from '../settings/settings.service';
 // v2.1 - supplier_email removed from PurchaseOrder payload
 
@@ -320,6 +322,7 @@ export class DaftraService {
       );
     }
 
+    if (invoice.daftraInvoiceId) throw new BadRequestException('المستخلص مرتبط بالفعل؛ تحقق من المطابقة قبل أي ترحيل آخر.');
     const isMainContract = invoice.contract.type === 'MAIN_CONTRACT';
     const totalDeductions =
       invoice.retentionAmount +
@@ -533,6 +536,7 @@ export class DaftraService {
     });
 
     if (!po) throw new BadRequestException('طلب الشراء غير موجود');
+    if (po.daftraId) throw new BadRequestException('أمر الشراء مرتبط بالفعل؛ تحقق من المطابقة قبل أي ترحيل آخر.');
 
     const { baseUrl, apiKey, domain } = await this.getDaftraConfig();
 
@@ -632,7 +636,9 @@ export class DaftraService {
       const daftraId =
         resData?.id?.toString() ||
         resData?.PurchaseOrder?.id?.toString() ||
-        `SYNCED-${Date.now()}`;
+        resData?.data?.id?.toString() ||
+        resData?.data?.PurchaseOrder?.id?.toString();
+      if (!daftraId) throw new BadRequestException('استجابة دفترة لم تتضمن رقم المستند. تحقق يدوياً قبل إعادة الترحيل.');
 
       return { status: 'success', daftraId };
     } catch (err: any) {
@@ -717,158 +723,89 @@ export class DaftraService {
   /**
    * Sync payment status from Daftra for an Invoice
    */
-  async syncInvoicePaymentStatus(invoiceId: string) {
-    const invoice = await this.prisma.invoice.findUnique({
-      where: { id: invoiceId },
-      include: { contract: true },
-    });
-
-    if (!invoice || !invoice.daftraInvoiceId) {
-      throw new BadRequestException('المستخلص غير مربوط بدفترة!');
-    }
-
+  private async reconcile(expected: ExpectedDocument) {
+    const empty = { reference: expected.reference, externalId: expected.externalId, kind: expected.kind,
+      localTotal: expected.localTotal, remoteTotal: null, difference: null, paymentVerified: false };
+    if (!expected.externalId) return { ...empty, status: 'UNLINKED', reason: 'NO_LINK' };
+    if (!/^\d+$/.test(expected.externalId)) return { ...empty, status: 'REVIEW', reason: 'IDENTITY' };
     const { apiKey, domain } = await this.getDaftraConfig();
-    const isMainContract = invoice.contract.type === 'MAIN_CONTRACT';
-
-    // Main contracts use orders, subcontracts use purchase_invoices
-    const endpoint = isMainContract ? 'orders' : 'purchase_invoices';
-
+    if (!apiKey || domain === 'example' || !/^[a-zA-Z0-9-]+$/.test(domain))
+      return { ...empty, status: 'ERROR', reason: 'CONFIG' };
+    const endpoint = expected.kind === 'ESTIMATE' ? 'estimates' : 'purchase_orders';
     try {
-      const response = await fetch(
-        `https://${domain}.daftra.com/api2/${endpoint}/${invoice.daftraInvoiceId}`,
-        {
-          method: 'GET',
-          headers: { APIKEY: apiKey, Accept: 'application/json' },
-        },
-      );
-
-      if (!response.ok) {
-        if (response.status === 404) {
-          // ✅ الميزة الجديدة: إذا تم حذف المستند من دفترة، أعد المستخلص لحالة المسودة
-          await this.prisma.invoice.update({
-            where: { id: invoiceId },
-            data: {
-              status: 'DRAFT',
-              daftraInvoiceId: null,
-              paymentStatus: 'UNPAID',
-              paidAmount: 0,
-            },
-          });
-          throw new BadRequestException(
-            'تنبيه: لم يتم العثور على المستند في دفترة (قد يكون محذوفاً). ' +
-              'تم إعادة المستخلص تلقائياً إلى حالة المسودة حتى تتمكن من إعادة الترحيل.',
-          );
-        }
-        throw new Error(`فشل الاتصال: ${response.status}`);
-      }
-
-      const resData = await response.json();
-      const nodeName = isMainContract ? 'Estimate' : 'PurchaseInvoice';
-      const daftraDoc =
-        resData.data?.[nodeName] ||
-        resData[nodeName] ||
-        resData.data?.PurchaseOrder ||
-        resData.data ||
-        {};
-
-      let payStatus = 'UNPAID';
-      let paidAmt = 0;
-
-      const totalAmount = Number(
-        daftraDoc.summary_total ??
-          daftraDoc.total ??
-          daftraDoc.total_amount ??
-          invoice.netAmount,
-      );
-      const dueAmount = Number(
-        daftraDoc.summary_unpaid ??
-          daftraDoc.due_amount ??
-          daftraDoc.unpaid ??
-          totalAmount,
-      );
-
-      // Check explicit payment_status if due amount isn't reliable
-      const daftraStatus = daftraDoc.payment_status || daftraDoc.status; // status=3 or 2 in some APIs means Paid
-
-      if (
-        daftraStatus === 3 ||
-        daftraStatus === 2 ||
-        daftraStatus === 'Paid' ||
-        daftraStatus === 'مدفوع'
-      ) {
-        payStatus = 'PAID';
-        paidAmt = totalAmount;
-      } else if (totalAmount > 0) {
-        if (dueAmount <= 0) {
-          payStatus = 'PAID';
-          paidAmt = totalAmount;
-        } else if (dueAmount < totalAmount) {
-          payStatus = 'PARTIAL';
-          paidAmt = totalAmount - dueAmount;
-        }
-      }
-
-      await this.prisma.invoice.update({
-        where: { id: invoiceId },
-        data: { paymentStatus: payStatus, paidAmount: paidAmt },
+      const response = await fetch(`https://${domain}.daftra.com/api2/${endpoint}/${expected.externalId}`, {
+        headers: { APIKEY: apiKey, Accept: 'application/json' },
+        signal: AbortSignal.timeout(7000),
       });
-
-      return {
-        paymentStatus: payStatus,
-        paidAmount: paidAmt,
-        daftraRaw: resData,
-      };
-    } catch (err: any) {
-      throw new BadRequestException(
-        `فشل استرداد حالة السداد من دفترة: ${err.message}`,
-      );
+      if (response.status === 404) return { ...empty, status: 'MISSING', reason: 'NOT_FOUND' };
+      if (!response.ok) return { ...empty, status: 'ERROR', reason: 'CONNECTION' };
+      return compareDocument(expected, await response.json());
+    } catch {
+      return { ...empty, status: 'ERROR', reason: 'CONNECTION' };
     }
   }
 
-  /**
-   * Sync Purchase Order status from Daftra - auto-reverts to PENDING if deleted (404)
-   */
+  private invoiceExpected(invoice: any): ExpectedDocument {
+    const main = invoice.contract.type === 'MAIN_CONTRACT';
+    return { reference: invoice.invoiceNumber, externalId: invoice.daftraInvoiceId,
+      kind: main ? 'ESTIMATE' : 'PURCHASE_ORDER', localTotal: invoice.netAmount,
+      partyId: main ? invoice.contract.project?.client?.daftraClientId ?? null : invoice.contract.subcontractor?.daftraSupplierId ?? null,
+      deferred: invoice.deferDeductions };
+  }
+
+  private poExpected(po: any): ExpectedDocument {
+    return { reference: po.poNumber, externalId: po.daftraId, kind: 'PURCHASE_ORDER',
+      localTotal: po.netAmount, partyId: po.supplier?.daftraSupplierId ?? null };
+  }
+
+  async projectReconciliation(projectId: string, user: any, pageInput: string) {
+    if (!user || (!['Admin', 'System Admin'].includes(user.role) &&
+      !['INVOICE_REVIEW', 'INVOICE_APPROVE', 'PO_APPROVE'].some(p => user.permissions?.includes(p))))
+      throw new ForbiddenException('Not authorized to review reconciliation');
+    const project = await this.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, managerId: true } });
+    const viewable = getViewableProjects(user);
+    if (!project || (viewable !== null && !viewable.includes(projectId) && project.managerId !== user.id))
+      throw new ForbiddenException('Project access denied');
+    const page = Math.min(100000, Math.max(1, Math.floor(Number(pageInput) || 1)));
+    const pageSize = 8;
+    const invoiceWhere = { projectId, OR: [{ status: { in: ['CERTIFIED', 'PAID'] } }, { daftraInvoiceId: { not: null } }] };
+    const poWhere = { projectId, OR: [{ status: { in: ['APPROVED', 'COMPLETED', 'DELIVERED'] } }, { daftraId: { not: null } }] };
+    const [invoiceCount, poCount] = await Promise.all([
+      this.prisma.invoice.count({ where: invoiceWhere }), this.prisma.purchaseOrder.count({ where: poWhere }),
+    ]);
+    const skip = (page - 1) * pageSize;
+    const invoiceTake = Math.min(pageSize, Math.max(0, invoiceCount - skip));
+    const invoices = invoiceTake ? await this.prisma.invoice.findMany({ where: invoiceWhere,
+      orderBy: [{ issueDate: 'desc' }, { id: 'asc' }], skip, take: invoiceTake,
+      include: { contract: { include: { subcontractor: true, project: { include: { client: true } } } } },
+    }) : [];
+    const poTake = pageSize - invoices.length;
+    const orders = poTake ? await this.prisma.purchaseOrder.findMany({ where: poWhere,
+      orderBy: [{ issueDate: 'desc' }, { id: 'asc' }], skip: Math.max(0, skip - invoiceCount), take: poTake,
+      include: { supplier: true },
+    }) : [];
+    const expected = [...invoices.map(i => this.invoiceExpected(i)), ...orders.map(p => this.poExpected(p))];
+    const rows = [];
+    for (let i = 0; i < expected.length; i += 4) rows.push(...await Promise.all(expected.slice(i, i + 4).map(e => this.reconcile(e))));
+    return { page, pageSize, total: invoiceCount + poCount, checkedAt: new Date().toISOString(), rows };
+  }
+
+  async syncInvoicePaymentStatus(invoiceId: string) {
+    const invoice = await this.prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      include: { contract: { include: { subcontractor: true, project: { include: { client: true } } } } },
+    });
+    if (!invoice) throw new BadRequestException('المستخلص غير موجود');
+    const reconciliation = await this.reconcile(this.invoiceExpected(invoice));
+    return { paymentStatus: invoice.paymentStatus, paidAmount: invoice.paidAmount, paymentVerified: false, reconciliation };
+  }
+
   async syncPurchaseOrderStatus(poId: string, daftraId: string) {
-    const { apiKey, domain } = await this.getDaftraConfig();
-
-    try {
-      const response = await fetch(
-        `https://${domain}.daftra.com/api2/purchase_orders/${daftraId}`,
-        {
-          method: 'GET',
-          headers: { APIKEY: apiKey, Accept: 'application/json' },
-        },
-      );
-
-      if (!response.ok) {
-        if (response.status === 404) {
-          // Preserve received transactions when the remote order disappears.
-          const receipts = await this.prisma.materialTransaction.count({ where: { poId, type: 'RECEIPT' } });
-          if (receipts > 0) throw new BadRequestException('أمر الشراء له استلامات؛ يجب مطابقة مستند دفترة يدوياً قبل إعادة الترحيل.');
-          // إعادة أمر الشراء لحالة المسودة إذا تم حذفه من دفترة
-          await this.prisma.purchaseOrder.update({
-            where: { id: poId },
-            data: { status: 'PENDING', daftraId: null },
-          });
-          throw new BadRequestException(
-            'تنبيه: لم يتم العثور على أمر الشراء في دفترة (قد يكون محذوفاً). ' +
-              'تم إعادته تلقائياً إلى حالة المسودة حتى تتمكن من إعادة الترحيل.',
-          );
-        }
-        throw new Error(`فشل الاتصال بدفترة: ${response.status}`);
-      }
-
-      const resData = await response.json();
-      const poData =
-        resData.data?.PurchaseOrder ||
-        resData.PurchaseOrder ||
-        resData.data ||
-        {};
-      return { status: 'synced', daftraData: poData };
-    } catch (err: any) {
-      throw new BadRequestException(
-        `فشل مزامنة أمر الشراء من دفترة: ${err.message}`,
-      );
-    }
+    const po = await this.prisma.purchaseOrder.findUnique({ where: { id: poId }, include: { supplier: true } });
+    if (!po || po.daftraId !== daftraId) throw new BadRequestException('ربط أمر الشراء غير صالح');
+    const reconciliation = await this.reconcile(this.poExpected(po));
+    if (['ERROR', 'MISSING', 'REVIEW', 'DIFFERENCE'].includes(reconciliation.status))
+      throw new BadRequestException('أمر الشراء يحتاج مطابقة؛ لم يتم تعديل الربط أو حالة أمر الشراء.');
+    return { status: 'synced', reconciliation };
   }
 }
