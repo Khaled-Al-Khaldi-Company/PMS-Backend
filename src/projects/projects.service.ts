@@ -6,6 +6,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, Project } from '@prisma/client';
 import { getViewableProjects } from '../common/permissions-helper';
+import { calculateFinancialPosition, margin } from '../common/financial-position';
 
 @Injectable()
 export class ProjectsService {
@@ -41,7 +42,7 @@ export class ProjectsService {
     });
   }
 
-  async findOne(id: string): Promise<Project> {
+  async findOne(id: string) {
     const project = await this.prisma.project.findUnique({
       where: { id },
       include: {
@@ -65,13 +66,20 @@ export class ProjectsService {
             taxAmount: true,
             retentionAmount: true,
             issueDate: true,
+            contractId: true,
+            contract: { select: { type: true } },
+            paidAmount: true,
+            paymentStatus: true,
           },
         },
       },
     });
     if (!project)
       throw new NotFoundException(`Project with ID ${id} not found`);
-    return project;
+    return {
+      ...project,
+      financialPosition: calculateFinancialPosition(project.invoices, project.purchaseOrders, project.expenses),
+    };
   }
 
   async update(id: string, data: Prisma.ProjectUpdateInput): Promise<Project> {
@@ -146,39 +154,16 @@ export class ProjectsService {
         .filter((c) => c.type === 'MAIN_CONTRACT')
         .reduce((sum, c) => sum + c.totalValue, 0);
 
-    // Calculate actual costs
-    // 1. PO Costs
-    const poCost = project.purchaseOrders
-      .filter((po) => po.status !== 'CANCELLED')
-      .reduce((sum, po) => sum + po.totalAmount, 0);
-    // 2. Subcontractor Invoices (Certified)
-    const subcontractorCosts = project.invoices
-      .filter(
-        (inv) =>
-          inv.contract.type !== 'MAIN_CONTRACT' && inv.status !== 'DRAFT',
-      )
-      .reduce((sum, inv) => sum + inv.grossAmount, 0);
-    // 3. Petty Cash and Site Expenses
-    const expensesCost = project.expenses
-      .filter((e) => e.status !== 'REJECTED')
-      .reduce((sum, e) => sum + e.amount, 0);
-
-    const actualTotalCost = poCost + subcontractorCosts + expensesCost;
+    const financialPosition = calculateFinancialPosition(project.invoices, project.purchaseOrders, project.expenses);
+    const { poCost, subcontractorCosts, expensesCost, actualRevenue, actualCost: actualTotalCost } = financialPosition;
     const costVariance = estimatedBudget - actualTotalCost;
-
-    // Actual revenue (Main Contract certified invoices)
-    const actualRevenue = project.invoices
-      .filter(
-        (inv) =>
-          inv.contract.type === 'MAIN_CONTRACT' && inv.status !== 'DRAFT',
-      )
-      .reduce((sum, inv) => sum + inv.grossAmount, 0);
     const revenueVariance = targetRevenue - actualRevenue;
 
     return {
       project: { id: project.id, name: project.name, code: project.code },
       estimatedBudget,
       targetRevenue,
+      financialPosition,
       actualTotalCost,
       actualRevenue,
       breakdown: { poCost, subcontractorCosts, expensesCost },
@@ -231,27 +216,8 @@ export class ProjectsService {
           .filter((c) => c.type === 'MAIN_CONTRACT')
           .reduce((sum, c) => sum + c.totalValue, 0);
 
-      const poCost = project.purchaseOrders
-        .filter((po) => po.status !== 'CANCELLED')
-        .reduce((sum, po) => sum + po.totalAmount, 0);
-      const subcontractorCosts = project.invoices
-        .filter(
-          (inv) =>
-            inv.contract?.type !== 'MAIN_CONTRACT' && inv.status !== 'DRAFT',
-        )
-        .reduce((sum, inv) => sum + inv.grossAmount, 0);
-      const expensesCost = project.expenses
-        .filter((e) => e.status !== 'REJECTED')
-        .reduce((sum, e) => sum + e.amount, 0);
-
-      const actualCost = poCost + subcontractorCosts + expensesCost;
-
-      const actualRevenue = project.invoices
-        .filter(
-          (inv) =>
-            inv.contract?.type === 'MAIN_CONTRACT' && inv.status !== 'DRAFT',
-        )
-        .reduce((sum, inv) => sum + inv.grossAmount, 0);
+      const financialPosition = calculateFinancialPosition(project.invoices, project.purchaseOrders, project.expenses);
+      const { poCost, subcontractorCosts, expensesCost, actualRevenue, actualCost } = financialPosition;
 
       totalTargetRevenue += targetRevenue;
       totalEstimatedBudget += estimatedBudget;
@@ -271,12 +237,8 @@ export class ProjectsService {
         estimatedBudget,
         actualRevenue,
         actualCost,
-        profitMargin:
-          actualRevenue > 0
-            ? ((actualRevenue - actualCost) / actualRevenue) * 100
-            : actualCost > 0
-              ? -100
-              : 0,
+        profitMargin: financialPosition.profitMargin,
+        financialPosition,
       };
     });
 
@@ -288,11 +250,10 @@ export class ProjectsService {
         totalActualRevenue,
         totalActualCost,
         grossProfit: totalActualRevenue - totalActualCost,
-        overallMargin:
-          totalActualRevenue > 0
-            ? ((totalActualRevenue - totalActualCost) / totalActualRevenue) *
-              100
-            : 0,
+        overallMargin: margin(totalActualRevenue, totalActualCost),
+        openPurchaseCommitments: projectSummaries.reduce((sum, p) => sum + p.financialPosition.openPurchaseCommitments, 0),
+        recordedCollections: projectSummaries.reduce((sum, p) => sum + p.financialPosition.recordedCollections, 0),
+        remainingCertifiedReceivable: projectSummaries.reduce((sum, p) => sum + p.financialPosition.remainingCertifiedReceivable, 0),
       },
       costBreakdown: {
         materials: poCostTotal,

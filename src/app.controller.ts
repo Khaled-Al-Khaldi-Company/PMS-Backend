@@ -2,6 +2,7 @@ import { Controller, Get, UseGuards } from '@nestjs/common';
 import { AppService } from './app.service';
 import { PrismaService } from './prisma/prisma.service';
 import { AuthGuard } from '@nestjs/passport';
+import { calculateFinancialPosition } from './common/financial-position';
 
 @Controller()
 export class AppController {
@@ -36,68 +37,28 @@ export class AppController {
       orderBy: { date: 'desc' },
     });
 
-    // Revenues (Main Contracts Invoices)
-    const revenueInvoices = invoices.filter(
-      (i) => i.contract?.type === 'MAIN_CONTRACT',
-    );
-    const certifiedRevenue = revenueInvoices
-      .filter((i) => i.status === 'CERTIFIED')
-      .reduce((acc, curr) => acc + Number(curr.netAmount), 0);
-
-    // Costs (Subcontracts + POs + Expenses)
-    const costInvoices = invoices.filter(
-      (i) => i.contract?.type !== 'MAIN_CONTRACT',
-    );
-    const totalCosts =
-      costInvoices.reduce((acc, curr) => acc + Number(curr.netAmount), 0) +
-      purchases.reduce((acc, p) => acc + p.netAmount, 0) +
-      expenses.reduce((acc, e) => acc + Number(e.amount), 0);
-
+    const financialPosition = calculateFinancialPosition(invoices, purchases, expenses);
+    const certifiedRevenue = financialPosition.actualRevenue;
+    const totalCosts = financialPosition.actualCost;
     const totalSubcontractors = await this.prisma.supplier.count();
 
-    // Chart Data: Group REVENUE by month (last 6 months)
-    const chartDataMap = new Map();
-    const now = new Date();
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const monthLabel = d.toLocaleString('ar-SA', { month: 'short' });
-      chartDataMap.set(monthLabel, { month: monthLabel, revenue: 0, cost: 0 });
-    }
-
-    revenueInvoices
-      .filter((i) => i.status === 'CERTIFIED')
-      .forEach((inv) => {
-        const d = new Date(inv.issueDate);
-        const monthLabel = d.toLocaleString('ar-SA', { month: 'short' });
-        if (chartDataMap.has(monthLabel)) {
-          chartDataMap.get(monthLabel).revenue += Number(inv.netAmount);
-        }
-      });
-
-    // Add Costs to Chart
-    costInvoices.forEach((inv) => {
-      const d = new Date(inv.issueDate);
-      const monthLabel = d.toLocaleString('ar-SA', { month: 'short' });
-      if (chartDataMap.has(monthLabel)) {
-        chartDataMap.get(monthLabel).cost += Number(inv.netAmount);
-      }
+    // Use year/month as the key, not a month name that repeats each year.
+    const chartData = Array.from({ length: 6 }, (_, index) => {
+      const now = new Date();
+      const start = new Date(now.getFullYear(), now.getMonth() - 5 + index, 1);
+      const end = new Date(start.getFullYear(), start.getMonth() + 1, 1);
+      const within = (date: Date) => date >= start && date < end;
+      const month = calculateFinancialPosition(
+        invoices.filter(i => within(i.issueDate)),
+        purchases.filter(p => within(p.issueDate)),
+        expenses.filter(e => within(e.date)),
+      );
+      return {
+        month: start.toLocaleString('ar-SA', { month: 'short', year: 'numeric', calendar: 'gregory' }),
+        revenue: month.actualRevenue,
+        cost: month.actualCost,
+      };
     });
-    purchases.forEach((po) => {
-      const d = new Date(po.issueDate);
-      const monthLabel = d.toLocaleString('ar-SA', { month: 'short' });
-      if (chartDataMap.has(monthLabel)) {
-        chartDataMap.get(monthLabel).cost += Number(po.netAmount);
-      }
-    });
-    expenses.forEach((exp) => {
-      const d = new Date(exp.date);
-      const monthLabel = d.toLocaleString('ar-SA', { month: 'short' });
-      if (chartDataMap.has(monthLabel)) {
-        chartDataMap.get(monthLabel).cost += Number(exp.amount);
-      }
-    });
-
-    const chartData = Array.from(chartDataMap.values());
 
     // Recent Activities (latest 6 mixed from invoices and POs)
     const allActivities = [
@@ -134,10 +95,8 @@ export class AppController {
       totalProjects,
       certifiedValue: certifiedRevenue,
       totalCosts,
-      profitMargin:
-        certifiedRevenue > 0
-          ? ((certifiedRevenue - totalCosts) / certifiedRevenue) * 100
-          : 0,
+      profitMargin: financialPosition.profitMargin,
+      financialPosition,
       totalSubcontractors,
       chartData,
       recentActivities: allActivities,

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { calculateFinancialPosition, isRevenue, isSubcontractCost, isDeliveredPurchase, isApprovedExpense } from '../common/financial-position';
 
 @Injectable()
 export class ReportsService {
@@ -88,70 +89,35 @@ export class ReportsService {
       include: { project: true },
     });
 
-    const rows: any[] = [];
-    let netRevenue = 0;
-    let totalCosts = 0;
-
-    invoices.forEach((inv) => {
-      if (inv.contract?.type === 'MAIN_CONTRACT') {
-        netRevenue += Number(inv.netAmount || 0);
-        rows.push({
-          id: inv.id,
-          date: inv.issueDate,
-          project: inv.project?.name || 'مشروع عام',
-          type: 'مستخلص إيرادات (مالك)',
-          amount: Number(inv.netAmount || 0),
-          status: inv.status,
-        });
-      } else {
-        totalCosts += Number(inv.netAmount || 0);
-        rows.push({
-          id: inv.id,
-          date: inv.issueDate,
-          project: inv.project?.name || 'مشروع عام',
-          type: 'مستخلص مقاول باطن',
-          amount: -Number(inv.netAmount || 0),
-          status: inv.status,
-        });
-      }
-    });
-
-    purchases.forEach((po) => {
-      totalCosts += Number(po.netAmount);
-      rows.push({
-        id: po.id,
-        date: po.issueDate,
-        project: po.project?.name,
-        type: 'أمر شراء مواد',
-        amount: -Number(po.netAmount),
-        status: po.status,
-      });
-    });
-
-    expenses.forEach((exp) => {
-      totalCosts += Number(exp.amount);
-      rows.push({
-        id: exp.id,
-        date: exp.date,
-        project: exp.project?.name || 'عام (نثرية أصول)',
-        type: `مصروف نثري`,
-        amount: -Number(exp.amount),
-        status: exp.status,
-      });
-    });
-
-    rows.sort(
-      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
-    );
+    const financialPosition = calculateFinancialPosition(invoices, purchases, expenses);
+    const rows = [
+      ...invoices.filter(isRevenue).map(inv => ({
+        id: inv.id, date: inv.issueDate, project: inv.project?.name || 'مشروع عام',
+        type: 'مستخلص إيرادات (مالك)', amount: Number(inv.grossAmount), status: inv.status,
+      })),
+      ...invoices.filter(isSubcontractCost).map(inv => ({
+        id: inv.id, date: inv.issueDate, project: inv.project?.name || 'مشروع عام',
+        type: 'مستخلص مقاول باطن', amount: -Number(inv.grossAmount), status: inv.status,
+      })),
+      ...purchases.filter(isDeliveredPurchase).map(po => ({
+        id: po.id, date: po.issueDate, project: po.project?.name,
+        type: 'أمر شراء مستلم', amount: -Number(po.totalAmount), status: po.status,
+      })),
+      ...expenses.filter(isApprovedExpense).map(exp => ({
+        id: exp.id, date: exp.date, project: exp.project?.name || 'عام (نثرية أصول)',
+        type: 'مصروف نثري معتمد', amount: -Number(exp.amount), status: exp.status,
+      })),
+    ];
+    rows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
     return {
       data: rows,
       summary: {
-        totalRevenue: netRevenue,
-        totalCosts: totalCosts,
-        profit: netRevenue - totalCosts,
-        margin:
-          netRevenue > 0 ? ((netRevenue - totalCosts) / netRevenue) * 100 : 0,
+        totalRevenue: financialPosition.actualRevenue,
+        totalCosts: financialPosition.actualCost,
+        profit: financialPosition.grossProfit,
+        margin: financialPosition.profitMargin,
+        financialPosition,
       },
     };
   }
