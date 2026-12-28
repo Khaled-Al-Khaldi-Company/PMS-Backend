@@ -25,3 +25,5 @@ prisma_err_utf8.txt
 ts_output.txt
 
 .vercel
+.env.*
+!.env.example

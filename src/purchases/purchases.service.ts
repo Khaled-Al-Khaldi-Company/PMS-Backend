@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { DaftraService } from '../daftra/daftra.service';
+import { Prisma } from '@prisma/client';
 import { getViewableProjects } from '../common/permissions-helper';
 
 @Injectable()
@@ -125,11 +126,13 @@ export class PurchasesService {
   }
 
   async update(id: string, data: any) {
-    const po = await this.prisma.purchaseOrder.findUnique({
+    return this.prisma.$transaction(async (tx) => {
+    const po = await tx.purchaseOrder.findUnique({
       where: { id },
-      include: { items: true, supplier: true },
+      include: { items: true, supplier: true, materialTransactions: { select: { id: true }, take: 1 } },
     });
     if (!po) throw new NotFoundException('طلب الشراء غير موجود');
+    if (po.materialTransactions.length) throw new BadRequestException('لا يمكن تعديل أمر شراء له حركات استلام.');
     if (po.status !== 'PENDING' && po.status !== 'APPROVED')
       throw new BadRequestException('لا يمكن تعديل طلب شراء في هذه الحالة');
     if (po.status === 'APPROVED' && po.daftraId)
@@ -138,17 +141,12 @@ export class PurchasesService {
     const { projectId, supplierName, expectedDate, hasVat, items } = data;
 
     const sName = (supplierName || po.supplier?.name || 'بدون اسم').trim();
-    const supplierRef = await this.prisma.supplier.findFirst({
+    const supplierRef = await tx.supplier.findFirst({
       where: { name: sName },
     });
     const supplierQuery = supplierRef
       ? { connect: { id: supplierRef.id } }
       : { create: { name: sName } };
-
-    // Delete old items
-    await this.prisma.purchaseOrderItem.deleteMany({
-      where: { purchaseOrderId: id },
-    });
 
     const totalAmount = items.reduce(
       (sum: number, item: any) =>
@@ -156,7 +154,7 @@ export class PurchasesService {
       0,
     );
 
-    return this.prisma.purchaseOrder.update({
+    return tx.purchaseOrder.update({
       where: { id },
       data: {
         project: { connect: { id: projectId } },
@@ -166,6 +164,7 @@ export class PurchasesService {
         taxAmount: hasVat ? totalAmount * 0.15 : 0,
         netAmount: hasVat ? totalAmount * 1.15 : totalAmount,
         items: {
+          deleteMany: {},
           create: items.map((item: any, i: number) => {
             const mName = item.materialName?.trim() || `مادة عامة ${i + 1}`;
             const mCode = mName.toUpperCase().replace(/\s+/g, '_') + '-MAT';
@@ -194,6 +193,7 @@ export class PurchasesService {
         supplier: true,
       },
     });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
   async syncStatusFromDaftra(id: string) {
@@ -253,20 +253,16 @@ export class PurchasesService {
   }
 
   async remove(id: string) {
-    const po = await this.prisma.purchaseOrder.findUnique({
-      where: { id },
-    });
-    if (!po) throw new NotFoundException('طلب الشراء غير موجود');
-    if (po.status !== 'PENDING')
-      throw new BadRequestException('لا يمكن حذف طلب شراء معتمد');
-
-    // Delete items first if cascade is not enabled
-    await this.prisma.purchaseOrderItem.deleteMany({
-      where: { purchaseOrderId: id },
-    });
-
-    return this.prisma.purchaseOrder.delete({
-      where: { id },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      const po = await tx.purchaseOrder.findUnique({
+        where: { id }, include: { materialTransactions: { select: { id: true }, take: 1 } },
+      });
+      if (!po) throw new NotFoundException('طلب الشراء غير موجود');
+      if (po.status !== 'PENDING' || po.materialTransactions.length)
+        throw new BadRequestException('لا يمكن حذف طلب شراء معتمد أو مرتبط بحركات مخزون.');
+      await tx.purchaseOrderItem.deleteMany({ where: { purchaseOrderId: id } });
+      return tx.purchaseOrder.delete({ where: { id } });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
+
 }

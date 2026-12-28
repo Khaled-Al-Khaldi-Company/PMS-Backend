@@ -1,4 +1,4 @@
-import { Controller, Post, Get, Param, UseGuards, Body } from '@nestjs/common';
+import { Controller, Post, Get, Param, UseGuards, Body, Req, Query } from '@nestjs/common';
 import { DaftraService } from './daftra.service';
 import { AuthGuard } from '@nestjs/passport';
 import { PermissionsGuard } from '../auth/permissions.guard';
@@ -8,9 +8,17 @@ import { Permissions } from '../auth/permissions.decorator';
 export class DaftraController {
   constructor(private readonly daftraService: DaftraService) {}
 
+  @UseGuards(AuthGuard('jwt'), PermissionsGuard)
+  @Permissions('PO_APPROVE')
   @Get('test-po')
   testPo() {
     return this.daftraService.testPo();
+  }
+
+  @UseGuards(AuthGuard('jwt'))
+  @Get('reconciliation/:projectId')
+  reconcile(@Param('projectId') projectId: string, @Query('page') page: string, @Req() req: any) {
+    return this.daftraService.projectReconciliation(projectId, req.user, page);
   }
 
   @UseGuards(AuthGuard('jwt'))
