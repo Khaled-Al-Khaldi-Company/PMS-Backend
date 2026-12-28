@@ -1,26 +1,20 @@
-# PMS Phase 2 — operational financial reporting
+# PMS phase 2: operational financial reporting and reconciliation
 
-## Proposed definition (review with finance before merging)
+## Computation rules
+- Certified owner and subcontract work: CERTIFIED/PAID invoices, gross amount before VAT and settlement deductions.
+- PO material receipt value: sum of linked RECEIPT movements on the movement date, capped at ordered quantity, using PO unit prices (weighted average if the same material appears at different prices). Such ambiguous lines and excess/missing receipt records are flagged.
+- COMPLETED is the actual inventory workflow status; legacy DELIVERED is also recognized for commitment/review. Neither status can invent receipt cost in the absence of movements.
+- Open commitment: approved/completed PO ordered value less cumulative accepted receipt value; pending orders separate. Commitments in dated reports are a current snapshot, not historical balances.
+- Approved expenses only. The operational surplus is not statutory P&L. Material receipt value is not consumption cost; an unlinked stock receipt is not automatically valued.
+- Net invoice amounts and stored paidAmount are settlement indicators, not bank cash flow; dated reports show invoice cohorts rather than payment dates.
 
-| Metric | Source and rule |
-|---|---|
-| Certified owner work | MAIN_CONTRACT invoices with CERTIFIED or PAID status, grossAmount before VAT and settlement deductions |
-| Certified subcontract work | SUBCONTRACT invoices with CERTIFIED or PAID status, grossAmount |
-| Delivered material purchase proxy | DELIVERED purchase orders, totalAmount before VAT |
-| Open purchase commitments | APPROVED purchase orders, totalAmount before VAT; kept outside incurred costs |
-| Pending requests | PENDING purchase orders; kept outside commitments and costs |
-| Approved expenses | APPROVED expenses, recorded amount (no VAT split in Expense schema) |
-| Operating work surplus | Certified owner work minus certified subcontract work, delivered purchases and approved expenses |
-| Recorded settlements | Certified invoices' netAmount and stored paidAmount, separate from gross work; not a dated cash-flow measure |
+## Safeguards
+Receipt requires an approved PO (if linked), positive quantity, adequate remaining quantity aggregated by material, and matching project warehouse if applicable. Complete the PO only once all quantities are received. Editing or deleting received PO documents is blocked. Issue checks available stock atomically; a central warehouse issue for a project needs a BOQ item for attribution. A missing Daftra PO with stock receipts requires manual reconciliation instead of resetting the local approval.
 
-Unknown contract types and nonapproved statuses are excluded. A zero revenue denominator yields zero margin by convention. The agreed scope is the same records and date basis; dashboard dates are document dates, not cash dates. No schema or Daftra writes.
-
-## Reconciliation gates
-
-- Compare each project's dashboard, budget report and Financial Summary for the same project/time scope.
-- Compare project detail frontend to its new financialPosition object; update it and labels before production release. Remove fixed KPI growth values.
-- Verify that the actual receipt workflow updates DELIVERED; the reviewed inventory and purchase service did not show a DELIVERED transition. Until receipt status is reliable, this proxy can understate material cost.
-- Determine whether delivered materials have been consumed, and reconcile with inventory movements and Daftra supplier invoices to avoid double counting.
-- Confirm VAT on expenses, treatment of penalties and other deductions, retention, advances, and deferred deductions with finance. Gross work is not statutory revenue recognition.
-- Match stored paidAmount to Daftra and confirm document mapping/status rules; do not infer a dated cash flow or assume payment data are current.
-- Run full backend build, Jest tests, and integration tests with representative sanitized records before merge.
+## Production reconciliation gates (no live writes performed)
+1. Run full Nest and Next build plus Jest and integration tests; verify the paired frontend and backend commits together on staging.
+2. Sample approved orders with zero, partial and full receipts; compare GRN quantities and value with source PO. Review mismatches, service purchases without GRN, unlinked receipts, duplicate prices and historic COMPLETED orders without movements.
+3. Match material issues to project warehouse/BOQ item. A proper consumption-cost subledger still requires auditable issue unit-cost snapshots, opening inventory valuation, transfers/returns and project allocation; do not add received value and consumption value together.
+4. Compare certified work, net amounts, recorded collections, and subcontract balances to Daftra reports/GL, checking VAT, retention, advances, penalties, open payment and duplicate documents.
+5. Confirm the same project's dashboard, budget and Financial Summary totals agree under the same record scope and dates. Validate full final day inclusion, receipts in subsequent months and negative surplus.
+6. Verify authorization and security separately before deploying. No production database changes or Daftra calls from this PR.

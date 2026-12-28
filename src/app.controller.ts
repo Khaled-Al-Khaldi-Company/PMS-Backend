@@ -2,7 +2,7 @@ import { Controller, Get, UseGuards } from '@nestjs/common';
 import { AppService } from './app.service';
 import { PrismaService } from './prisma/prisma.service';
 import { AuthGuard } from '@nestjs/passport';
-import { calculateFinancialPosition } from './common/financial-position';
+import { calculateFinancialPosition, purchaseFinancialInclude } from './common/financial-position';
 
 @Controller()
 export class AppController {
@@ -29,6 +29,7 @@ export class AppController {
 
     // Purchases (Material Costs)
     const purchases = await this.prisma.purchaseOrder.findMany({
+      include: purchaseFinancialInclude,
       orderBy: { issueDate: 'desc' },
     });
 
@@ -50,8 +51,9 @@ export class AppController {
       const within = (date: Date) => date >= start && date < end;
       const month = calculateFinancialPosition(
         invoices.filter(i => within(i.issueDate)),
-        purchases.filter(p => within(p.issueDate)),
+        purchases,
         expenses.filter(e => within(e.date)),
+        { from: start, until: end },
       );
       return {
         month: start.toLocaleString('ar-SA', { month: 'short', year: 'numeric', calendar: 'gregory' }),

@@ -6,7 +6,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, Project } from '@prisma/client';
 import { getViewableProjects } from '../common/permissions-helper';
-import { calculateFinancialPosition, margin } from '../common/financial-position';
+import { calculateFinancialPosition, margin, purchaseFinancialInclude } from '../common/financial-position';
 
 @Injectable()
 export class ProjectsService {
@@ -53,7 +53,7 @@ export class ProjectsService {
           include: { subcontractor: true },
         },
         manager: { select: { id: true, firstName: true, lastName: true } },
-        purchaseOrders: true,
+        purchaseOrders: { include: purchaseFinancialInclude },
         expenses: true,
         dailyReports: { include: { labors: true, equipments: true } },
         invoices: {
@@ -95,7 +95,7 @@ export class ProjectsService {
       include: {
         contracts: true,
         invoices: true,
-        purchaseOrders: true,
+        purchaseOrders: { include: purchaseFinancialInclude },
       },
     });
 
@@ -136,7 +136,7 @@ export class ProjectsService {
         boqItems: true,
         contracts: true,
         purchaseOrders: {
-          include: { items: { include: { material: true } } },
+          include: { ...purchaseFinancialInclude, items: { include: { material: true } } },
         },
         invoices: {
           include: { details: true, contract: true },
@@ -191,7 +191,7 @@ export class ProjectsService {
       where,
       include: {
         contracts: true,
-        purchaseOrders: true,
+        purchaseOrders: { include: purchaseFinancialInclude },
         invoices: {
           include: { contract: true },
         },
@@ -252,6 +252,7 @@ export class ProjectsService {
         grossProfit: totalActualRevenue - totalActualCost,
         overallMargin: margin(totalActualRevenue, totalActualCost),
         openPurchaseCommitments: projectSummaries.reduce((sum, p) => sum + p.financialPosition.openPurchaseCommitments, 0),
+        purchaseReviewCount: projectSummaries.reduce((sum, p) => sum + p.financialPosition.purchaseReviewCount, 0),
         recordedCollections: projectSummaries.reduce((sum, p) => sum + p.financialPosition.recordedCollections, 0),
         remainingCertifiedReceivable: projectSummaries.reduce((sum, p) => sum + p.financialPosition.remainingCertifiedReceivable, 0),
       },

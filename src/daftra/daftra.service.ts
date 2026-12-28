@@ -842,6 +842,9 @@ export class DaftraService {
 
       if (!response.ok) {
         if (response.status === 404) {
+          // Preserve received transactions when the remote order disappears.
+          const receipts = await this.prisma.materialTransaction.count({ where: { poId, type: 'RECEIPT' } });
+          if (receipts > 0) throw new BadRequestException('أمر الشراء له استلامات؛ يجب مطابقة مستند دفترة يدوياً قبل إعادة الترحيل.');
           // إعادة أمر الشراء لحالة المسودة إذا تم حذفه من دفترة
           await this.prisma.purchaseOrder.update({
             where: { id: poId },

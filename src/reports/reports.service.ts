@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { calculateFinancialPosition, isRevenue, isSubcontractCost, isDeliveredPurchase, isApprovedExpense } from '../common/financial-position';
+import { calculateFinancialPosition, isRevenue, isSubcontractCost, purchaseFinancialInclude, valuePurchaseReceipts, isApprovedExpense } from '../common/financial-position';
 
 @Injectable()
 export class ReportsService {
@@ -19,8 +19,11 @@ export class ReportsService {
         dateFilterExpense.date.gte = new Date(startDate);
       }
       if (endDate) {
-        dateFilter.issueDate.lte = new Date(endDate);
-        dateFilterExpense.date.lte = new Date(endDate);
+        const end = new Date(endDate);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) end.setUTCDate(end.getUTCDate() + 1);
+        else end.setTime(end.getTime() + 1);
+        dateFilter.issueDate.lt = end;
+        dateFilterExpense.date.lt = end;
       }
     }
 
@@ -80,8 +83,8 @@ export class ReportsService {
     });
 
     const purchases = await this.prisma.purchaseOrder.findMany({
-      where: { ...projectFilter, ...dateFilter },
-      include: { project: true, supplier: true },
+      where: projectFilter,
+      include: { project: true, ...purchaseFinancialInclude },
     });
 
     const expenses = await this.prisma.expense.findMany({
@@ -89,7 +92,8 @@ export class ReportsService {
       include: { project: true },
     });
 
-    const financialPosition = calculateFinancialPosition(invoices, purchases, expenses);
+    const period = { from: dateFilter.issueDate?.gte, until: dateFilter.issueDate?.lt };
+    const financialPosition = calculateFinancialPosition(invoices, purchases, expenses, period);
     const rows = [
       ...invoices.filter(isRevenue).map(inv => ({
         id: inv.id, date: inv.issueDate, project: inv.project?.name || 'مشروع عام',
@@ -99,10 +103,10 @@ export class ReportsService {
         id: inv.id, date: inv.issueDate, project: inv.project?.name || 'مشروع عام',
         type: 'مستخلص مقاول باطن', amount: -Number(inv.grossAmount), status: inv.status,
       })),
-      ...purchases.filter(isDeliveredPurchase).map(po => ({
-        id: po.id, date: po.issueDate, project: po.project?.name,
-        type: 'أمر شراء مستلم', amount: -Number(po.totalAmount), status: po.status,
-      })),
+      ...purchases.flatMap(po => valuePurchaseReceipts(po, period).receiptRows.map(receipt => ({
+        id: receipt.id, date: receipt.date, project: po.project?.name,
+        type: 'استلام مواد (بتكلفة أمر الشراء)', amount: -receipt.value, status: 'RECEIPT',
+      }))),
       ...expenses.filter(isApprovedExpense).map(exp => ({
         id: exp.id, date: exp.date, project: exp.project?.name || 'عام (نثرية أصول)',
         type: 'مصروف نثري معتمد', amount: -Number(exp.amount), status: exp.status,
